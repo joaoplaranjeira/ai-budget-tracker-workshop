@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using BudgetTracker.Api.Features.Intelligence.Search;
 using BudgetTracker.Api.Infrastructure;
 using BudgetTracker.Api.Infrastructure.Extensions;
 using Microsoft.EntityFrameworkCore;
@@ -9,6 +10,7 @@ namespace BudgetTracker.Api.Features.Transactions.Import.Enhancement;
 public class TransactionEnhancer : ITransactionEnhancer
 {
     private readonly IAzureChatService _chatService;
+    private readonly IAzureEmbeddingService _embeddingService;  // Add embedding service
     private readonly ILogger<TransactionEnhancer> _logger;
     private readonly BudgetTrackerContext _context; // Add database context
 
@@ -18,10 +20,12 @@ public class TransactionEnhancer : ITransactionEnhancer
 
     public TransactionEnhancer(
         IAzureChatService chatService,
+        IAzureEmbeddingService embeddingService,
         ILogger<TransactionEnhancer> logger,
         BudgetTrackerContext context) // Inject database context
     {
         _chatService = chatService;
+        _embeddingService = embeddingService;
         _logger = logger;
         _context = context;
     }
@@ -30,7 +34,7 @@ public class TransactionEnhancer : ITransactionEnhancer
         List<string> descriptions,
         string account,
         string userId,
-        string? currentImportSessionHash = null)
+        string currentImportSessionHash)
     {
         if (!descriptions.Any())
             return new List<EnhancedTransactionDescription>();
@@ -39,9 +43,8 @@ public class TransactionEnhancer : ITransactionEnhancer
 
         try
         {
-            // Always retrieve recent transactions for context (empty list if none exist)
-            // Exclude current import session to avoid using uncategorized transactions as context
-            var contextTransactions = await GetRecentTransactionsAsync(userId, account, DefaultContextLimit, currentImportSessionHash);
+            // Retrieve semantically similar transactions for context (RAG)
+            var contextTransactions = await GetSemanticContextTransactionsAsync(descriptions, userId, account, DefaultContextLimit, currentImportSessionHash);
 
             _logger.LogInformation("Retrieved {ContextCount} context transactions for account {Account}",
                 contextTransactions.Count, account);
@@ -69,28 +72,60 @@ public class TransactionEnhancer : ITransactionEnhancer
         }
     }
 
-    private async Task<List<Transaction>> GetRecentTransactionsAsync(
+    private async Task<List<Transaction>> GetSemanticContextTransactionsAsync(
+        List<string> descriptions,
         string userId,
         string account,
         int limit,
-        string? excludeImportSessionHash = null)
+        string excludeImportSessionHash)
     {
-        var cutoffDate = DateTime.UtcNow.AddDays(-ContextWindowDays);
-
-        var query = _context.Transactions
-            .Where(t => t.UserId == userId && t.Account == account && t.Date >= cutoffDate)
-            .Where(t => !string.IsNullOrEmpty(t.Category)); // Only include categorized transactions
-
-        // Exclude current import session to avoid using uncategorized transactions as context
-        if (!string.IsNullOrEmpty(excludeImportSessionHash))
+        try
         {
-            query = query.Where(t => t.ImportSessionHash != excludeImportSessionHash);
-        }
+            // Combine a few descriptions into a single query to generate an embedding
+            var combinedQuery = string.Join(" ", descriptions.Take(5));
 
-        return await query
-            .OrderByDescending(t => t.Date)
-            .Take(limit)
-            .ToListAsync();
+            var queryEmbedding = await _embeddingService.GenerateEmbeddingAsync(combinedQuery);
+            var vectorString = queryEmbedding.ToString();
+
+            var cutoffDate = DateTime.UtcNow.AddDays(-ContextWindowDays);
+
+            var conditions = new List<string>
+            {
+                "\"Embedding\" IS NOT NULL",
+                "\"UserId\" = {0}",
+                "\"Account\" = {1}",
+                "\"Date\" >= {2}",
+                "\"Category\" IS NOT NULL AND \"Category\" != ''",
+                "\"ImportSessionHash\" != {3}",
+            };
+
+            var parameters = new List<object> { userId, account, cutoffDate, excludeImportSessionHash, vectorString, limit };
+
+            var whereClause = string.Join(" AND ", conditions);
+
+            var sql = $@"
+                SELECT *
+                FROM ""Transactions""
+                WHERE {whereClause}
+                 AND cosine_distance(""Embedding"", {{4}}::vector) < 0.6
+                ORDER BY cosine_distance(""Embedding"", {{4}}::vector) ASC,
+                         ""Date"" DESC
+                LIMIT {{5}}";
+
+            var similarTransactions = await _context.Transactions
+                .FromSqlRaw(sql, parameters.ToArray())
+                .ToListAsync();
+
+            _logger.LogInformation("Found {Count} semantically similar context transactions for enhancement",
+                similarTransactions.Count);
+
+            return similarTransactions;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to get semantic context, falling back to empty context");
+            return new List<Transaction>();
+        }
     }
 
     private string CreateEnhancedSystemPrompt(List<Transaction> contextTransactions)
